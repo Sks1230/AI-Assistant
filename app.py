@@ -1,5 +1,6 @@
 import streamlit as st
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 # Fix event loop
 try:
@@ -14,33 +15,50 @@ from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_ollama import OllamaLLM
 from duckduckgo_search import DDGS
 
-# 🌐 Internet search function
+# ⚡ Thread pool for parallel execution
+executor = ThreadPoolExecutor()
+
+# 🌐 Fast search
 def search_web(query):
-    results = []
-    with DDGS() as ddgs:
-        for r in ddgs.text(query, max_results=3):
-            results.append(r["body"])
-    return "\n".join(results)
+    try:
+        results = []
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=2):
+                results.append(r["body"])
+        return "\n".join(results)
+    except:
+        return ""
 
-# UI config
-st.set_page_config(page_title="🔥 AI Assistant", layout="wide")
+# 📄 PDF search
+def search_pdf(db, query):
+    try:
+        docs = db.similarity_search(query, k=1)
+        return "\n".join([d.page_content[:300] for d in docs])
+    except:
+        return ""
 
-# Sidebar
+# ⚡ Cache DB
+@st.cache_resource
+def create_db(texts):
+    embeddings = HuggingFaceEmbeddings(
+        model_name="all-MiniLM-L6-v2"
+    )
+    return FAISS.from_texts(texts, embeddings)
+
+# UI
+st.set_page_config(page_title="⚡ PRO AI", layout="wide")
+
 with st.sidebar:
-    st.title("⚙️ Settings")
+    st.title("⚙️ PRO Settings")
     uploaded_file = st.file_uploader("Upload PDF", type="pdf")
 
     if st.button("🧹 Clear Chat"):
         st.session_state.chat_history = []
 
-    st.markdown("---")
-    st.caption("PDF + Internet AI 🚀")
+st.title("⚡ Ultra Fast PRO AI")
+st.caption("Parallel AI • Instant Response 🚀")
 
-# Title
-st.title("🤖 AI Assistant")
-st.caption("Chat with PDF + Internet (No API)")
-
-# Session state
+# Session
 if "db" not in st.session_state:
     st.session_state.db = None
 
@@ -52,93 +70,79 @@ if uploaded_file:
     with open("temp.pdf", "wb") as f:
         f.write(uploaded_file.read())
 
-    with st.spinner("📄 Processing PDF..."):
+    with st.spinner("Processing PDF..."):
         loader = PyPDFLoader("temp.pdf")
-        documents = loader.load()
+        docs = loader.load()
 
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=500,
             chunk_overlap=50
         )
-        docs = splitter.split_documents(documents)
+        docs = splitter.split_documents(docs)
 
         texts = []
-        for doc in docs:
-            content = doc.page_content
-            if content and isinstance(content, str):
-                content = content.strip()
-                if len(content) > 20:
-                    texts.append(content)
+        for d in docs:
+            if d.page_content and isinstance(d.page_content, str):
+                t = d.page_content.strip()
+                if len(t) > 20:
+                    texts.append(t)
 
-        if not texts:
-            st.error("❌ No valid text found in PDF")
-            st.stop()
+        st.session_state.db = create_db(texts[:500])
 
-        embeddings = HuggingFaceEmbeddings(
-            model_name="all-MiniLM-L6-v2"
-        )
+    st.success("PDF Ready ⚡")
 
-        st.session_state.db = FAISS.from_texts(texts[:500], embeddings)
-
-    st.success("✅ PDF ready!")
-
-# 💬 Show chat history
+# 💬 Chat display
 for msg in st.session_state.chat_history:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
 # 💬 Input
-user_input = st.chat_input("Ask something...")
+user_input = st.chat_input("Ask anything...")
 
 if user_input:
-    st.session_state.chat_history.append({
-        "role": "user",
-        "content": user_input
-    })
+    st.session_state.chat_history.append({"role": "user", "content": user_input})
 
     with st.chat_message("user"):
         st.markdown(user_input)
 
     try:
-        llm = OllamaLLM(model="llama3")
+        llm = OllamaLLM(model="phi3")
 
-        context = ""
-        if st.session_state.db:
-            docs = st.session_state.db.similarity_search(user_input, k=2)
-            context = "\n".join([d.page_content[:500] for d in docs])
+        # ⚡ PARALLEL EXECUTION
+        future_pdf = executor.submit(search_pdf, st.session_state.db, user_input) if st.session_state.db else None
+        future_web = executor.submit(search_web, user_input)
 
-        # 🔥 HYBRID LOGIC (PDF → Internet)
-        if not context or len(context.strip()) < 50:
-            web_data = search_web(user_input)
+        pdf_context = future_pdf.result() if future_pdf else ""
+        web_context = future_web.result()
 
+        # 🧠 SMART DECISION
+        if pdf_context and len(pdf_context) > 50:
             prompt = f"""
-You are a helpful AI assistant.
+Answer using PDF:
 
-Use the internet data below to answer clearly.
+{pdf_context}
 
-Internet Data:
-{web_data}
-
-Question:
-{user_input}
+Question: {user_input}
 """
-            response = llm.invoke(prompt)
-
         else:
             prompt = f"""
-Answer using the PDF context below.
+Answer using internet data:
 
-Context:
-{context}
+{web_context}
 
-Question:
-{user_input}
+Question: {user_input}
 """
-            response = llm.invoke(prompt)
 
-        # Show response
+        response = ""
+
         with st.chat_message("assistant"):
-            st.markdown(response)
+            placeholder = st.empty()
+
+            for chunk in llm.stream(prompt):
+                response += chunk
+                placeholder.markdown(response + "▌")
+
+            placeholder.markdown(response)
 
         st.session_state.chat_history.append({
             "role": "assistant",
@@ -146,4 +150,4 @@ Question:
         })
 
     except Exception as e:
-        st.error(f"Error: {e}")
+        st.error(str(e))
